@@ -37,35 +37,173 @@ function ensureDir(dir) {
 function readText(file, fallback = '') {
   try {
     return fs.readFileSync(file, 'utf8')
-  } catch {
-    return fallback
+  } catch (err) {
+    if (err?.code === 'ENOENT') return fallback
+    throw new Error(`读取文本文件失败：${file}（${err?.code || 'ERROR'}: ${err?.message || err}）`)
   }
 }
 
+// Synchronous sleep: the storage helpers form a synchronous read-modify-write
+// section and must not yield while they hold a lock.
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch { /* the caller will simply retry sooner */ }
+}
+
+const RENAME_RETRY_DELAYS_MS = [25, 75, 150]
+
 function writeTextAtomic(file, text) {
   ensureDir(path.dirname(file))
-  const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8)
-  fs.writeFileSync(tmp, text, 'utf8')
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex')
+  let fd
   try {
-    fs.renameSync(tmp, file)
-  } catch {
-    fs.writeFileSync(file, text, 'utf8')
+    fd = fs.openSync(tmp, 'wx')
+    fs.writeFileSync(fd, text, 'utf8')
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+  } catch (err) {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd) } catch { /* ignore */ }
+    }
     try { fs.unlinkSync(tmp) } catch { /* ignore */ }
+    throw new Error(`写入临时文件失败：${tmp}（${err?.code || 'ERROR'}: ${err?.message || err}）`)
+  }
+
+  let lastError
+  for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      fs.renameSync(tmp, file)
+      return
+    } catch (err) {
+      lastError = err
+      if (attempt < RENAME_RETRY_DELAYS_MS.length) sleepSync(RENAME_RETRY_DELAYS_MS[attempt])
+    }
+  }
+  // Never fall back to an in-place overwrite: report the failure and leave the
+  // previous complete file untouched.
+  try { fs.unlinkSync(tmp) } catch { /* ignore */ }
+  throw new Error(`原子替换文件失败：${file}（${lastError?.code || 'ERROR'}: ${lastError?.message || lastError}），临时文件已清理`)
+}
+
+function backupCorruptFile(file) {
+  const ts = new Date().toISOString().replace(/[:.]/g, '-')
+  const backup = `${file}.corrupt-${ts}`
+  try {
+    fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL)
+    return backup
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      const alt = `${backup}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`
+      fs.copyFileSync(file, alt, fs.constants.COPYFILE_EXCL)
+      return alt
+    }
+    throw err
   }
 }
 
 function readJson(file, fallback) {
-  const text = readText(file)
-  if (!text.trim()) return fallback
+  let text
+  try {
+    text = fs.readFileSync(file, 'utf8')
+  } catch (err) {
+    if (err?.code === 'ENOENT') return fallback
+    throw new Error(`读取 JSON 文件失败：${file}（${err?.code || 'ERROR'}: ${err?.message || err}）`)
+  }
   try {
     return JSON.parse(text)
-  } catch {
-    return fallback
+  } catch (err) {
+    let backup
+    try {
+      backup = backupCorruptFile(file)
+    } catch (backupErr) {
+      throw new Error(`JSON 文件损坏：${file}（${err?.message || err}）；备份失败：${backupErr?.message || backupErr}`)
+    }
+    throw new Error(`JSON 文件损坏：${file}（${err?.message || err}）。原文件已备份到 ${backup}，请修复或删除后重试。`)
   }
 }
 
 function writeJson(file, value) {
   writeTextAtomic(file, JSON.stringify(value, null, 2) + '\n')
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process file lock (exclusive lock file + stale-lock recovery)
+// ---------------------------------------------------------------------------
+
+const LOCK_TIMEOUT_MS = 10000
+const LOCK_RETRY_MS = 25
+const LOCK_STALE_MS = 30000
+const LOCK_HARD_STALE_MS = 120000
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
+  }
+}
+
+function reclaimStaleLock(lockFile) {
+  let stat
+  try {
+    stat = fs.statSync(lockFile)
+  } catch {
+    return
+  }
+  const age = Date.now() - stat.mtimeMs
+  if (age <= LOCK_STALE_MS) return
+  let info = null
+  try {
+    info = JSON.parse(fs.readFileSync(lockFile, 'utf8'))
+  } catch { /* an unreadable lock is reclaimed once the hard timeout passes */ }
+  const sameHost = !info || !info.host || info.host === os.hostname()
+  const ownerAlive = !!info && sameHost && pidAlive(Number(info.pid))
+  if (ownerAlive && age <= LOCK_HARD_STALE_MS) return
+  try { fs.unlinkSync(lockFile) } catch { /* another waiter may have reclaimed it */ }
+}
+
+// fn must be synchronous; the lock is released when it returns or throws.
+function withLock(lockFile, fn) {
+  ensureDir(path.dirname(lockFile))
+  const startedAt = Date.now()
+  let fd
+  for (;;) {
+    try {
+      fd = fs.openSync(lockFile, 'wx')
+      break
+    } catch (err) {
+      const code = err?.code
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EBUSY') {
+        throw new Error(`无法创建锁文件：${lockFile}（${code || 'ERROR'}: ${err?.message || err}）`)
+      }
+      reclaimStaleLock(lockFile)
+      if (Date.now() - startedAt >= LOCK_TIMEOUT_MS) {
+        throw new Error(`等待文件锁超时（${LOCK_TIMEOUT_MS}ms）：${lockFile}`)
+      }
+      sleepSync(LOCK_RETRY_MS)
+    }
+  }
+  try {
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), createdAt: nowIso() }), 'utf8')
+  } catch (err) {
+    try { fs.closeSync(fd) } catch { /* ignore */ }
+    try { fs.unlinkSync(lockFile) } catch { /* ignore */ }
+    throw new Error(`写入锁文件失败：${lockFile}（${err?.message || err}）`)
+  }
+  try {
+    return fn()
+  } finally {
+    try { fs.closeSync(fd) } catch { /* ignore */ }
+    try { fs.unlinkSync(lockFile) } catch { /* ignore */ }
+  }
+}
+
+function registryLockFile() {
+  return registryFile() + '.lock'
 }
 
 function oneLine(text, max = 200) {
@@ -114,32 +252,36 @@ function projectTasksFile(entry) {
 
 function ensureProject(absPath, name) {
   const abs = path.resolve(absPath)
-  const list = loadRegistry()
-  let entry = list.find((e) => norm(e.path) === norm(abs))
-  if (!entry) {
-    entry = {
-      id: projectIdFor(abs),
-      name: name || path.basename(abs) || abs,
-      path: abs,
-      createdAt: nowIso(),
-      lastActiveAt: nowIso(),
+  return withLock(registryLockFile(), () => {
+    const list = loadRegistry()
+    let entry = list.find((e) => norm(e.path) === norm(abs))
+    if (!entry) {
+      entry = {
+        id: projectIdFor(abs),
+        name: name || path.basename(abs) || abs,
+        path: abs,
+        createdAt: nowIso(),
+        lastActiveAt: nowIso(),
+      }
+      list.push(entry)
+      saveRegistry(list)
+    } else if (name && name !== entry.name) {
+      entry.name = name
+      saveRegistry(list)
     }
-    list.push(entry)
-    saveRegistry(list)
-  } else if (name && name !== entry.name) {
-    entry.name = name
-    saveRegistry(list)
-  }
-  return entry
+    return entry
+  })
 }
 
 function touchProject(entry) {
-  const list = loadRegistry()
-  const hit = list.find((e) => e.id === entry.id)
-  if (hit) {
-    hit.lastActiveAt = nowIso()
-    saveRegistry(list)
-  }
+  withLock(registryLockFile(), () => {
+    const list = loadRegistry()
+    const hit = list.find((e) => e.id === entry.id)
+    if (hit) {
+      hit.lastActiveAt = nowIso()
+      saveRegistry(list)
+    }
+  })
 }
 
 function currentCwd(ctx, exec) {
@@ -377,7 +519,35 @@ function taskBrief(task) {
   }
 }
 
-async function buildWorkbenchData(ctx) {
+// Exact lookup by session id. The workbench's recent-session list is capped for
+// display only and must never be used to decide whether a saved session exists.
+async function lookupAssistantSession(sq, sessionId) {
+  const id = String(sessionId || '').trim()
+  if (!id) return null
+  try {
+    const obs = await sq.readTitleSnapshot(id)
+    const header = obs?.session
+    if (!header || header.id !== id || header.agentPreset !== 'private-assistant') return null
+    return {
+      id: header.id,
+      title: obs?.title?.title || '(无标题)',
+      cwd: header.cwd || '',
+      createdAt: header.createdAt || 0,
+    }
+  } catch (err) {
+    if (err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null
+    throw err
+  }
+}
+
+async function buildWorkbenchData(ctx, options = {}) {
+  const sq = getService(ctx, 'sessionQuery')
+  if (options.sessionId) {
+    return {
+      generatedAt: nowIso(),
+      assistantSession: sq ? await lookupAssistantSession(sq, options.sessionId) : null,
+    }
+  }
   const registry = loadRegistry()
   const projects = registry.slice(0, 50).map((entry) => {
     const tasks = loadTasks(entry)
@@ -401,7 +571,6 @@ async function buildWorkbenchData(ctx) {
     ...taskBrief(task),
   }))
   let assistantSessions = []
-  const sq = getService(ctx, 'sessionQuery')
   if (sq) {
     try {
       const all = await sq.listSessions()
@@ -443,7 +612,7 @@ export function apply(ctx) {
   register(ctx, ctx.tools, {
     name: 'assistant_memory',
     description:
-      '读取、覆盖或追加私人助理的长期记忆。scope="global" 是跨项目共享记忆；scope="project" 是当前或指定项目的记忆（项目可用路径、名称或 id 指定）。只保存长期有效的偏好、决策、约束和背景，不保存密钥。',
+      '读取、覆盖或追加私人助理的长期记忆。scope="global" 是跨项目共享记忆；scope="project" 是当前或指定项目的记忆（项目可用路径、名称或 id 指定）。read 默认返回完整内容，可用 offset/maxChars 分页读取；只保存长期有效的偏好、决策、约束和背景，不保存密钥。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -453,6 +622,8 @@ export function apply(ctx) {
         project: { type: 'string', description: '仅 scope="project" 时有效：项目路径、名称或 id；省略为当前会话项目。' },
         content: { type: 'string', description: 'write/append 的内容。' },
         heading: { type: 'string', description: 'append 时的段落标题；省略用当前 UTC 时间。' },
+        offset: { type: 'number', description: 'read 可选：起始字符偏移（从 0 开始）；省略为 0。' },
+        maxChars: { type: 'number', description: 'read 可选：最多返回的字符数；省略返回完整内容。结果会标明总长度与是否已截断。' },
       },
       required: ['action'],
     },
@@ -471,26 +642,54 @@ export function apply(ctx) {
       }
       if (action === 'read') {
         const text = readText(file)
-        return { text: text.trim() ? truncate(text, 20000) : (scope === 'global' ? '(全局记忆为空)' : '(项目记忆为空)') }
+        if (!text.trim()) return { text: scope === 'global' ? '(全局记忆为空)' : '(项目记忆为空)' }
+        const total = text.length
+        const paged = args.offset !== undefined || args.maxChars !== undefined
+        let offset = 0
+        if (args.offset !== undefined) {
+          const n = Number(args.offset)
+          if (!Number.isFinite(n) || n < 0) throw new Error('offset 必须是非负数字。')
+          offset = Math.floor(n)
+        }
+        let maxChars = total
+        if (args.maxChars !== undefined) {
+          const n = Number(args.maxChars)
+          if (!Number.isFinite(n) || n < 1) throw new Error('maxChars 必须是正数。')
+          maxChars = Math.floor(n)
+        }
+        // Default read returns the complete content: anything accepted by write
+        // must be readable again without an implicit truncation.
+        if (!paged) return { text }
+        const start = Math.min(offset, total)
+        const end = Math.min(total, start + maxChars)
+        const chunk = text.slice(start, end)
+        const truncated = end < total
+        const header = `[记忆总长度 ${total} 字符；本次返回 [${start}, ${end})，共 ${chunk.length} 字符；${truncated ? '已截断' : '未截断'}]`
+        const footer = truncated ? `\n[已截断；可用 offset=${end} 继续读取]` : ''
+        return { text: header + '\n' + chunk + footer }
       }
       if (action !== 'write' && action !== 'append') throw new Error('未知 action：' + action)
       const content = String(args.content ?? '')
       if (!content.trim()) throw new Error('write/append 需要非空 content。')
       if (content.length > 50000) throw new Error('content 过长（上限 50000 字符），请分几次追加。')
-      let next
-      if (action === 'write') {
-        next = content.endsWith('\n') ? content : content + '\n'
-      } else {
-        const current = readText(file)
-        const title = content.startsWith('# ') ? '\n' : `\n## ${oneLine(args.heading || stamp(), 120)}\n\n`
-        let base = current
-        if (!base.trim()) base = scope === 'global' ? '# 全局记忆\n' : `# 项目记忆 · ${entry.name}\n`
-        next = base + title + content.replace(/\s+$/, '') + '\n'
-      }
-      if (next.length > 300000) throw new Error('记忆文件超过 300000 字符上限，请先整理或覆盖。')
-      writeTextAtomic(file, next)
+      let nextLength = 0
+      withLock(file + '.lock', () => {
+        let next
+        if (action === 'write') {
+          next = content.endsWith('\n') ? content : content + '\n'
+        } else {
+          const current = readText(file)
+          const title = content.startsWith('# ') ? '\n' : `\n## ${oneLine(args.heading || stamp(), 120)}\n\n`
+          let base = current
+          if (!base.trim()) base = scope === 'global' ? '# 全局记忆\n' : `# 项目记忆 · ${entry.name}\n`
+          next = base + title + content.replace(/\s+$/, '') + '\n'
+        }
+        if (next.length > 300000) throw new Error('记忆文件超过 300000 字符上限，请先整理或覆盖。')
+        writeTextAtomic(file, next)
+        nextLength = next.length
+      })
       if (entry) touchProject(entry)
-      return { text: `已${action === 'write' ? '写入' : '追加'}${scope === 'global' ? '全局' : '项目'}记忆：${file}（${next.length} 字符）` }
+      return { text: `已${action === 'write' ? '写入' : '追加'}${scope === 'global' ? '全局' : '项目'}记忆：${file}（${nextLength} 字符）` }
     },
   })
 
@@ -520,10 +719,10 @@ export function apply(ctx) {
       const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {}
       const action = args.action || 'list'
       const entry = resolveProject(ctx, exec, args.project)
-      const tasks = loadTasks(entry)
       const limit = Math.max(1, Math.min(100, Number(args.limit) || 30))
 
       if (action === 'list') {
+        const tasks = loadTasks(entry)
         let rows = tasks
         if (args.status) rows = rows.filter((t) => t.status === args.status)
         rows = rows.slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))).slice(0, limit)
@@ -532,6 +731,7 @@ export function apply(ctx) {
       }
       if (action === 'get') {
         if (!args.id) throw new Error('get 需要 id。')
+        const tasks = loadTasks(entry)
         const hit = tasks.find((t) => t.id === args.id)
         if (!hit) throw new Error('未找到任务：' + args.id)
         return { text: formatProjectLine(entry) + '\n\n' + formatTask(hit) }
@@ -541,7 +741,7 @@ export function apply(ctx) {
         if (!title) throw new Error('create 需要 title。')
         const status = args.status && TASK_STATUSES.has(args.status) ? args.status : 'pending'
         const task = {
-          id: 't-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+          id: 't-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
           title,
           details: String(args.details ?? ''),
           status,
@@ -552,31 +752,39 @@ export function apply(ctx) {
           updatedAt: nowIso(),
         }
         if (status === 'done') task.completedAt = task.updatedAt
-        tasks.push(task)
-        saveTasks(entry, tasks)
+        withLock(projectTasksFile(entry) + '.lock', () => {
+          const tasks = loadTasks(entry)
+          tasks.push(task)
+          saveTasks(entry, tasks)
+        })
         touchProject(entry)
         return { text: `已创建任务：${task.id}\n` + formatProjectLine(entry) + '\n\n' + formatTask(task) }
       }
       if (action === 'update') {
         if (!args.id) throw new Error('update 需要 id。')
-        const hit = tasks.find((t) => t.id === args.id)
-        if (!hit) throw new Error('未找到任务：' + args.id)
-        for (const key of ['title', 'details', 'owner', 'result']) {
-          if (args[key] !== undefined) hit[key] = String(args[key])
-        }
-        if (args.status !== undefined) {
-          if (!TASK_STATUSES.has(args.status)) throw new Error('非法 status：' + args.status)
-          hit.status = args.status
-          if (args.status === 'done') hit.completedAt = nowIso()
-        }
-        if (args.artifacts !== undefined) {
-          if (!Array.isArray(args.artifacts)) throw new Error('artifacts 必须是字符串数组。')
-          hit.artifacts = args.artifacts.map(String)
-        }
-        hit.updatedAt = nowIso()
-        saveTasks(entry, tasks)
+        let updated
+        withLock(projectTasksFile(entry) + '.lock', () => {
+          const tasks = loadTasks(entry)
+          const hit = tasks.find((t) => t.id === args.id)
+          if (!hit) throw new Error('未找到任务：' + args.id)
+          for (const key of ['title', 'details', 'owner', 'result']) {
+            if (args[key] !== undefined) hit[key] = String(args[key])
+          }
+          if (args.status !== undefined) {
+            if (!TASK_STATUSES.has(args.status)) throw new Error('非法 status：' + args.status)
+            hit.status = args.status
+            if (args.status === 'done') hit.completedAt = nowIso()
+          }
+          if (args.artifacts !== undefined) {
+            if (!Array.isArray(args.artifacts)) throw new Error('artifacts 必须是字符串数组。')
+            hit.artifacts = args.artifacts.map(String)
+          }
+          hit.updatedAt = nowIso()
+          saveTasks(entry, tasks)
+          updated = hit
+        })
         touchProject(entry)
-        return { text: '已更新任务：' + hit.id + '\n' + formatTask(hit) }
+        return { text: '已更新任务：' + updated.id + '\n' + formatTask(updated) }
       }
       throw new Error('未知 action：' + action)
     },
@@ -688,7 +896,9 @@ export function apply(ctx) {
               res.end()
               return
             }
-            const data = await buildWorkbenchData(hostCtx)
+            const requestUrl = new URL(req.url || '/', 'http://localhost')
+            const sessionId = requestUrl.searchParams.get('sessionId') || ''
+            const data = await buildWorkbenchData(hostCtx, { sessionId: sessionId || undefined })
             res.statusCode = 200
             res.setHeader('content-type', 'application/json; charset=utf-8')
             res.setHeader('cache-control', 'no-store')

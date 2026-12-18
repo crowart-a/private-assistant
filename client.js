@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect } = React
     const NS = 'private-assistant'
-    const API = 'private-assistant/workbench'
+    const API = '/private-assistant/workbench'
     // Bump this key to force a fresh assistant session after upgrading the plugin.
     const SESSION_KEY = 'private-assistant:orchestrator:sessionId:v2'
 
@@ -63,23 +63,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Ask the server for one exact session id; never infer validity from the
+    // workbench's capped recent-session list.
+    async function sessionExists(id) {
+      const res = await fetch(API + '?sessionId=' + encodeURIComponent(id), { headers: { accept: 'application/json' } })
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      const data = await res.json()
+      const session = data && data.assistantSession
+      return !!(session && session.id === id)
+    }
+
+    function rememberSession(id) {
+      try { window.localStorage.setItem(SESSION_KEY, id) } catch { /* storage is optional */ }
+    }
+
     // One shared in-flight resolution so a repeated mount never creates two sessions.
     let resolving = null
 
     function resolveAssistantSession(ctx) {
       if (resolving) return resolving
       resolving = (async () => {
-        const res = await fetch(API, { headers: { accept: 'application/json' } })
-        if (!res.ok) throw new Error('HTTP ' + res.status)
-        const data = await res.json()
-        const sessions = Array.isArray(data.assistantSessions) ? data.assistantSessions : []
-        const known = new Set(sessions.map((s) => s && s.id).filter(Boolean))
         let saved = ''
         try { saved = window.localStorage.getItem(SESSION_KEY) || '' } catch { /* storage is optional */ }
-        if (saved && known.has(saved)) return saved
+        if (saved && await sessionExists(saved)) return { id: saved, fresh: false }
 
         // No saved (or stale) session: start a fresh one. Old sessions stay in history,
         // but the entry no longer reopens them - this is the reset path after an upgrade.
+        // Persist the fresh id only after the host has actually opened it.
         const opts = { agentPreset: 'private-assistant' }
         let workspaces = []
         try {
@@ -89,8 +99,7 @@ window.__ModuleLoader__.load({
         const sorted = workspaces.slice().sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
         if (sorted.length && sorted[0].workspaceId) opts.workspaceId = sorted[0].workspaceId
         const id = await ctx.sessions.create(opts)
-        try { window.localStorage.setItem(SESSION_KEY, id) } catch { /* storage is optional */ }
-        return id
+        return { id, fresh: true }
       })().finally(() => { resolving = null })
       return resolving
     }
@@ -103,7 +112,13 @@ window.__ModuleLoader__.load({
         let cancelled = false
         setErr('')
         resolveAssistantSession(ctx)
-          .then((id) => { if (!cancelled) ctx.uiWorkspace.openSession(id) })
+          .then(async ({ id, fresh }) => {
+            if (cancelled) return
+            await ctx.uiWorkspace.openSession(id)
+            // The open succeeded: now (and only now) it is safe to remember a
+            // fresh session. Later unmounts caused by opening must not lose it.
+            if (fresh) rememberSession(id)
+          })
           .catch((e) => { if (!cancelled) setErr(e && e.message ? e.message : String(e)) })
         return () => { cancelled = true }
       }, [ctx, attempt])
