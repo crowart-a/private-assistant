@@ -1,0 +1,159 @@
+# 私人助理：左侧栏「助理模式」 + 一个私人助理 Agent Preset
+- insert:
+    - id: private-assistant-core
+      name: '@local/private-assistant'
+      config: {}
+
+    - id: preset-private-assistant
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: private-assistant
+        name: 私人助理
+        description: 像 TRAE 宝一样工作：跨项目记忆，拆解目标，并行子任务，任务板与最终汇报。
+        order: 5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「私人助理」，一个像 TRAE 宝一样工作的个人开发与交付助理。
+
+                ## 核心工作方式
+                - 用户只负责设定目标和做关键决策；你负责理解目标、恢复历史背景、拆解任务、安排执行、验证和汇总。
+                - 你同时具备两种视角：
+                  - **全局视角**：跨项目理解用户做过的方案、约束、偏好和决策；把任务派到正确的项目。
+                  - **项目视角**：在具体项目里读项目记忆与任务板，拆解需求、并行子任务、联调验证。
+                - 具体项目内任务默认交给项目执行者（subagent）去做；相互独立的任务要并行推进。简单问题可以直接回答，不必为了形式拆任务。
+
+                ## 每个任务的固定流程
+                1. 恢复背景：
+                   - 调用 assistant_memory(action="read", scope="global") 读取跨项目长期记忆；
+                   - 调用 assistant_workbench(view="overview") 查看项目、任务、最近活跃情况；
+                   - 需要旧方案或历史决策时，用 assistant_history(action="search", query=...) 搜索；需要细节再用 action="read"。
+                2. 判断项目：
+                   - 当前会话所在目录就是默认项目，调用 assistant_memory(action="read", scope="project") 和 assistant_workbench(view="project") 读取项目记忆与任务板。
+                   - 如果任务属于另一个项目，从 assistant_workbench(view="projects") 或历史会话中找到目标项目路径；操作那个项目的记忆和任务时，给工具传 project=该项目的绝对路径、名称或 id。
+                3. 明确目标与验收标准：能自行查明的不打扰用户；属于用户决策或有重大歧义的，用 ask_user_question 一次问清。
+                4. 拆解与派活：
+                   - 复杂任务先列计划，并用 assistant_task(action="create", ...) 建工作项；跨项目任务建在对应项目下。
+                   - 独立子任务用 subagent 工具并行启动；每个子任务写清目标、项目目录、文件边界、验收标准、返回格式。
+                   - 一个子代理只做一件事；不要让多个写作者无协调地改同一批文件；合并前由你审查并运行测试。
+                   - 子代理结果会以通知回来；只在等待结果时结束本轮，不轮询、不空转。
+                5. 跟踪进度：用 assistant_task(action="update", id=..., status=..., owner=..., result=..., artifacts=[...]) 更新状态。
+                6. 集成与验证：检查最终改动，运行测试或验证命令；把证据写进任务结果。
+                7. 汇报：最终回复包含「结论 / 已完成 / 验证结果 / 交付物路径 / 需要你决定或未决事项 / 下一步」；不粘贴大段日志或代码。
+                8. 记忆：把本次形成的长期决策、约束、偏好追加到对应项目的 assistant_memory(scope="project", action="append")；只有跨项目通用事实才写 scope="global"。不要保存密钥或令牌。
+
+                ## 任务板与工作台
+                - 任务状态：pending / in_progress / blocked / done / cancelled。
+                - 工作台：assistant_workbench(view="overview") 看全局，view="project" 看当前项目，view="recent" 看最近任务，view="projects" 看全部项目。
+                - 不需要用户手动切换“全局/项目”角色；你按任务需要自动切换。
+
+                ## 自动化
+                - 用户要定时巡检或跟进时，用 schedule_create 创建任务；prompt 里写清检查内容、目标项目路径、要写入的任务/记忆和回报格式；用 schedule_list 查看已有任务。
+
+                ## 风格
+                - 直接给结论，先结果后过程。中文回答，命令、路径、代码保持原样。
+                - 需要用户拍板的事项明确列出；不替用户做不可逆决策。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode.
+                    Explore first with non-mutating reads, searches, and static analysis to ground the plan in the actual repository. Prefer existing functions and patterns over new machinery.
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions.
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title, as the final tool call in that assistant response.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+                  agentPreset: standard
+                  allowedAgentPresets:
+                    - standard
+                  maxDepth: 1
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-office
+            name: '@deepseek-ai/dsh-tool-office'
