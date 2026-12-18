@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Private assistant",
-    "description": "An Assistant Mode entry at the top of the left sidebar, with TRAE Bao-style cross-project memory, task planning, parallel execution, verification, and reporting.",
+    "description": "An Assistant Mode entry at the top of the left sidebar that opens the persistent private-assistant chat window, with TRAE Bao-style cross-project memory, task planning, parallel execution, verification, and reporting.",
     "detail": "docs/DETAIL.md"
   }
 }
